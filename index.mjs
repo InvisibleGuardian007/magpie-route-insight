@@ -120,8 +120,18 @@ function uiBuild() {
 // frame-ancestors 故意留空：magpie 把插件页面放在它自己的页面里，禁掉祖先会让界面显示不出来。
 // frame-src 'self'：只为了「HTML 动画」那张卡 —— 模型交的整份文档要放进 iframe 才能跑 CSS 动画。
 // 那个页面自己有更窄的 CSP（只放开内联样式，脚本和外部资源早就剥掉了），见 ART_CSP。
-const CSP =
-  "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'";
+// Wails hosts this page inside its own webview/sandbox, where 'self' can be opaque
+// (wails://localhost or null) and would block our own static assets and /api calls.
+function cspFor(port) {
+  const origins = "http://127.0.0.1:" + port + " http://localhost:" + port;
+  return (
+    "default-src 'none'; style-src 'self' " + origins +
+    "; script-src 'self' " + origins +
+    "; img-src 'self' " + origins + " data:; connect-src 'self' " + origins +
+    "; frame-src 'self' " + origins +
+    "; base-uri 'none'; form-action 'none'"
+  );
+}
 
 // 「HTML 动画」的产物：一份文档一个文件，前端用 iframe 打开。
 const ART_CSP =
@@ -189,6 +199,7 @@ function pick(name, fallback) {
 
 function buildService(options) {
   // 这个服务只让「自己打开的页面」调：HTML 里带着它，别的来源拿不到。见 start() 里的说明。
+  const port = numberFrom(options && options.port, 4397, 1024, 65535);
   const SERVICE_TOKEN = String((options && options.serviceToken) || "");
   const bytes = numberFrom(options && options.historyBytes, 24 * 1024 * 1024, 1024 * 1024, 256 * 1024 * 1024);
   const keep = numberFrom(options && options.keepRows, 60000, 1000, 400000);
@@ -377,7 +388,7 @@ function buildService(options) {
     res.writeHead(200, {
       "content-type": TYPES[path.extname(file)] || "application/octet-stream",
       "cache-control": "no-store",
-      "content-security-policy": CSP
+      "content-security-policy": cspFor(port)
     });
     res.end(body);
   }
@@ -720,7 +731,16 @@ let labDataPromise = null;
   });
 
   return new Promise((resolve, reject) => {
-    server.once("error", reject);
+    let retries = 0;
+    server.on("error", (error) => {
+      // Host restarts can briefly leave the previous listener on this port.
+      if (error && error.code === "EADDRINUSE" && retries < 24) {
+        retries += 1;
+        setTimeout(() => server.listen(port, host), 250);
+        return;
+      }
+      reject(error);
+    });
     server.listen(port, host, () => {
       console.log("route-insight: http://" + host + ":" + port + "  (usage.jsonl 只读)");
       resolve({ port, close: () => server.close() });
@@ -742,7 +762,8 @@ export default {
         return null;
       });
     }
-    await starting;
+    const started = await starting;
+    if (!started) starting = null;
     return {};
   }
 };
